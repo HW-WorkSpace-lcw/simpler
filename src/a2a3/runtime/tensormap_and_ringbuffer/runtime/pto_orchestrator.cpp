@@ -297,8 +297,9 @@ static bool append_fanin_or_fail(
     // keyed to the live producer, and doing it before the ++ still suppresses a
     // double-count for a producer named twice in one submission.
     prod_state->lock_fanout();
+    PTO2TaskState pstate = prod_state->task_state.load(std::memory_order_acquire);
     bool gone = prod_state->task == nullptr || prod_state->task->task_id.local() != producer_task_id.local() ||
-                prod_state->task_state.load(std::memory_order_acquire) == PTO2_TASK_CONSUMED;
+                pstate == PTO2_TASK_CONSUMED;
     bool claim = !gone && !fanin_builder->mark_seen(prod_ring, prod_slot);
     if (claim) {
         // Low bits hold the consumer count; bit31 is the scope ref. The consumer
@@ -343,6 +344,43 @@ static bool append_fanin_or_fail(
     entry->slot_state = prod_state;
     fanin_builder->count++;
     return true;
+}
+
+static bool all_claimed_fanin_completed(const PTO2FaninBuilder &fanin_builder) {
+    if (fanin_builder.count == 0) return true;
+    return fanin_builder.for_each([](PTO2TaskSlotState *producer) -> bool {
+        return producer != nullptr &&
+               producer->task_state.load(std::memory_order_acquire) >= PTO2_TASK_COMPLETED;
+    });
+}
+
+static bool route_orch_inline_ready(PTO2SchedulerState *sched, PTO2TaskSlotState &slot_state) {
+    if (slot_state.active_mask.to_shape() == PTO2ResourceShape::DUMMY) {
+        if (!sched->try_claim_ready_once(slot_state)) return false;
+        sched->dummy_ready_queue.push(&slot_state);
+        return true;
+    }
+    return sched->route_ready_once(slot_state);
+}
+
+static bool try_orch_prewire_task(PTO2SchedulerState *sched, PTO2TaskSlotState &slot_state, int32_t wfanin) {
+    if (wfanin <= 0) return false;
+
+    auto &rss = sched->ring_sched_states[slot_state.ring_id];
+    if (!rss.try_lock_dep_pool()) return false;
+
+    bool can_prewire = true;
+    if (rss.dep_pool.available() < wfanin) {
+        int32_t sm_last_alive = rss.ring->fc.last_task_alive.load(std::memory_order_acquire);
+        rss.dep_pool.reclaim(*rss.ring, sm_last_alive);
+        can_prewire = rss.dep_pool.available() >= wfanin;
+    }
+
+    if (can_prewire) {
+        sched->wire_task(rss, &slot_state, wfanin);
+    }
+    rss.unlock_dep_pool();
+    return can_prewire;
 }
 
 static void scope_tasks_push(PTO2OrchestratorState *orch, PTO2TaskSlotState *task_slot_state);
@@ -437,6 +475,7 @@ static bool prepare_task(
     out->slot_state->bind_ring(ring_id);
     out->slot_state->reset_for_reuse();
     out->slot_state->fanin_count = 0;
+    out->slot_state->dep_pool_mark = 0;
 
     out->payload->prefetch(args.tensor_count(), args.scalar_count());
 
@@ -864,12 +903,33 @@ static TaskOutputTensors submit_task_common(
 
     CYCLE_COUNT_LAP(g_orch_args_cycle);
 
-    // === STEP 6: push to wiring queue ===
-    // Deferred wiring: orchestrator only stores dependency metadata and increments
-    // fanout_count. The actual fanout_head wiring (lock + dep_pool + early_finished)
-    // is handled asynchronously by scheduler thread 0 via the wiring queue.
+    // === STEP 6: inline already-ready tasks or push to wiring queue ===
+    // Zero-fanin tasks and tasks whose claimed producers are already completed
+    // do not need fanout links or dep_pool entries, so O can make them ready
+    // immediately and skip S-side wiring.
+    bool inline_wired = false;
+    if (fanin_builder.count == 0) {
+        cur_slot_state.fanin_count = 1;
+        cur_slot_state.fanin_refcount.store(1, std::memory_order_release);
+        (void)route_orch_inline_ready(sched, cur_slot_state);
+        inline_wired = true;
+    } else if (all_claimed_fanin_completed(fanin_builder)) {
+        int32_t ready_seed = fanin_builder.count + 1;
+        cur_slot_state.fanin_count = ready_seed;
+        payload.dispatch_fanin.store(fanin_builder.count, std::memory_order_release);
+        cur_slot_state.fanin_refcount.store(ready_seed, std::memory_order_release);
+        (void)route_orch_inline_ready(sched, cur_slot_state);
+        inline_wired = true;
+    } else if (try_orch_prewire_task(sched, cur_slot_state, fanin_builder.count)) {
+        inline_wired = true;
+    }
+
+    // Deferred wiring: for tasks that still need live producer fanout links,
+    // orchestrator only stores dependency metadata and increments fanout_count.
+    // The actual fanout_head wiring (lock + dep_pool + early_finished) is
+    // handled asynchronously by scheduler thread 0 via the wiring queue.
     // Push to global wiring queue — scheduler sets fanin_count, wires fanout, checks readiness
-    if (!sched->wiring.queue.push(&cur_slot_state)) {
+    if (!inline_wired && !sched->wiring.queue.push(&cur_slot_state)) {
         // producer_blocked is the wiring deadlock detector's "orchestrator is
         // stuck in push" observable: set ONLY while we actually spin (queue
         // full), cleared on exit, so the just-filled-then-scope_end case (push
@@ -1071,7 +1131,7 @@ TaskOutputTensors PTO2OrchestratorState::alloc_tensors(const L0TaskArgs &args) {
         // required so scope_end can release the producer-side reference and
         // drive the slot to CONSUMED, but worker dispatch fields are never
         // observed for hidden alloc tasks.
-        prepared.slot_state->task_state.store(PTO2_TASK_COMPLETED, std::memory_order_release);
+        prepared.slot_state->mark_completed();
     }
     orch->inline_completed_tasks++;
 

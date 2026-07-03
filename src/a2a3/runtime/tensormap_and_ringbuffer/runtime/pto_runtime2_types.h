@@ -401,6 +401,15 @@ static_assert(
 // never reach -> provable deadlock.
 static constexpr uint32_t PTO2_FANOUT_SCOPE_BIT = 0x80000000u;
 
+enum PTO2ReadyState : uint8_t {
+    PTO2_READY_UNCLAIMED = 0,
+    PTO2_READY_CLAIMED = 1,
+};
+
+enum PTO2CompletionFlag : uint8_t {
+    PTO2_COMPLETION_DONE = 2,
+};
+
 struct alignas(64) PTO2TaskSlotState {
     // Fanout lock + list (accessed together under lock in on_task_complete)
     std::atomic<int32_t> fanout_lock;  // Per-task spinlock (0=unlocked, 1=locked)
@@ -437,7 +446,7 @@ struct alignas(64) PTO2TaskSlotState {
     // sequenced before on_subtask_complete's acq_rel fetch_add and the read
     // after, so all earlier subtasks' writes are visible to the last subtask.
     std::atomic<bool> any_subtask_deferred{false};
-    uint8_t _async_pad{0};
+    std::atomic<uint8_t> ready_state{PTO2_READY_UNCLAIMED};
     int32_t dep_pool_mark{0};  // Dep pool top after wiring (thread-0-only)
 
     std::atomic<int16_t> completed_subtasks{0};  // Each core completion increments by 1
@@ -467,6 +476,15 @@ struct alignas(64) PTO2TaskSlotState {
         task = t;
     }
 
+    void mark_completed() {
+        task_state.store(PTO2_TASK_COMPLETED, std::memory_order_release);
+        ready_state.fetch_or(PTO2_COMPLETION_DONE, std::memory_order_release);
+    }
+
+    bool is_completion_flag_set() const {
+        return (ready_state.load(std::memory_order_acquire) & PTO2_COMPLETION_DONE) != 0;
+    }
+
     /**
      * Reset dynamic scheduling fields for slot reuse.
      * Called by advance_ring_pointers() after a slot transitions to CONSUMED
@@ -487,6 +505,7 @@ struct alignas(64) PTO2TaskSlotState {
         completed_subtasks.store(0, std::memory_order_relaxed);
         next_block_idx.store(0, std::memory_order_relaxed);
         any_subtask_deferred.store(false, std::memory_order_relaxed);
+        ready_state.store(PTO2_READY_UNCLAIMED, std::memory_order_relaxed);
         // Note: payload spec fields (spec_state / staged_core_mask / dispatch_fanin /
         // spec_chain_*) are NOT reset here — this method skips the payload by
         // contract. They are (re)initialized in PTO2TaskPayload::init on every

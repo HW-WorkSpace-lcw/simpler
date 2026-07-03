@@ -561,6 +561,11 @@ struct CompletionStats {
     bool mixed_task_completed;  // True only when this callback completed a mixed task
 };
 
+struct PTO2WakeWaiter {
+    std::atomic<int32_t> next;
+    uint64_t task_id_raw;
+};
+
 /**
  * Layout descriptor produced by PTO2SchedulerState::reserve_layout(). Holds
  * the arena offsets of every sub-region the scheduler needs plus the
@@ -572,9 +577,14 @@ struct PTO2SchedulerLayout {
     size_t off_early_dispatch_queue_slots;
     size_t off_dep_pool_entries[PTO2_MAX_RING_DEPTH];
     size_t off_wiring_spsc_buffer;
+    size_t off_wake_heads;
+    size_t off_wake_waiters;
     uint64_t ready_queue_capacity;
     uint64_t spsc_capacity;
     int32_t dep_pool_capacities[PTO2_MAX_RING_DEPTH];
+    int32_t wake_ring_offsets[PTO2_MAX_RING_DEPTH];
+    int32_t wake_ring_capacities[PTO2_MAX_RING_DEPTH];
+    int32_t wake_total_slots;
 };
 
 /**
@@ -594,8 +604,9 @@ struct PTO2SchedulerState {
         PTO2SharedMemoryRingHeader *ring;
         int32_t last_task_alive;
         std::atomic<int32_t> advance_lock;  // multi-thread CAS
+        std::atomic<int32_t> dep_pool_lock;
 
-        // --- Cache Line 1+: Thread 0 only (wiring dep_pool) ---
+        // --- Cache Line 1+: wiring dep_pool ---
         alignas(64) PTO2DepListPool dep_pool;
         // One-shot latch for the wiring-queue deadlock report (thread 0 only):
         // the drain breaks on dep_pool exhaustion every call while wedged, so
@@ -617,6 +628,24 @@ struct PTO2SchedulerState {
         void destroy();
 
         void sync_to_sm() { ring->fc.last_task_alive.store(last_task_alive, std::memory_order_release); }
+
+        bool try_lock_dep_pool() {
+            int32_t expected = 0;
+            return dep_pool_lock.compare_exchange_strong(
+                expected, 1, std::memory_order_acquire, std::memory_order_relaxed
+            );
+        }
+
+        void lock_dep_pool() {
+            for (;;) {
+                while (dep_pool_lock.load(std::memory_order_acquire) != 0) {
+                    SPIN_WAIT_HINT();
+                }
+                if (try_lock_dep_pool()) return;
+            }
+        }
+
+        void unlock_dep_pool() { dep_pool_lock.store(0, std::memory_order_release); }
 
 #if PTO2_PROFILING
         void publish_dep_pool_snapshot() {
@@ -672,11 +701,14 @@ struct PTO2SchedulerState {
     struct alignas(64) WiringState {
         static constexpr uint64_t BATCH_SIZE = 30;
         static constexpr int BACKOFF_LIMIT = 32;
+        // Startup gets a shorter wait so S can overlap O's first small batch.
+        static constexpr int STARTUP_BACKOFF_LIMIT = 4;
 
         // --- Thread 0 exclusive: local batch buffer + backoff ---
         int batch_count = 0;
         int batch_index = 0;
         int backoff_counter = 0;
+        bool startup_drained = false;
         PTO2TaskSlotState *batch[BATCH_SIZE];
 
         // --- SPSC queue: orchestrator (push) ↔ thread 0 (pop) ---
@@ -698,7 +730,91 @@ struct PTO2SchedulerState {
     );
     static_assert(sizeof(WiringState) == 640, "WiringState must be exactly 10 cache lines (640B)");
 
+    struct PendingReadyEntry {
+        PTO2TaskSlotState *slot_state{nullptr};
+        uint64_t task_id_raw{PTO2TaskId::invalid().raw};
+    };
+
+    struct alignas(64) PendingReadyState {
+        static constexpr bool ENABLE_DISCOVERY = false;
+        static constexpr uint32_t CAPACITY = ENABLE_DISCOVERY ? PTO2_WRIRING_QUEUE_SIZE : 1;
+        static constexpr uint32_t POLL_BUDGET = 16;
+        static constexpr int32_t MIN_FANIN = 8;
+        static_assert((CAPACITY & (CAPACITY - 1)) == 0, "pending FIFO capacity must be power-of-two");
+
+        PendingReadyEntry entries[CAPACITY];
+        uint32_t head{0};
+        uint32_t tail{0};
+        uint32_t count{0};
+
+        void reset_for_reuse() {
+            head = 0;
+            tail = 0;
+            count = 0;
+        }
+
+        bool try_push(PTO2TaskSlotState *slot_state) {
+            if (count >= CAPACITY || slot_state == nullptr || slot_state->task == nullptr) return false;
+            entries[tail] = PendingReadyEntry{slot_state, slot_state->task->task_id.raw};
+            tail = (tail + 1) & (CAPACITY - 1);
+            count++;
+            return true;
+        }
+
+        bool try_pop(PendingReadyEntry &entry) {
+            if (count == 0) return false;
+            entry = entries[head];
+            head = (head + 1) & (CAPACITY - 1);
+            count--;
+            return true;
+        }
+    };
+
+    struct WakeListState {
+        static constexpr int32_t EMPTY = -1;
+        static constexpr int32_t CLOSED = -2;
+
+        std::atomic<int32_t> *heads{nullptr};
+        PTO2WakeWaiter *waiters{nullptr};
+        int32_t ring_offsets[PTO2_MAX_RING_DEPTH]{};
+        int32_t ring_capacities[PTO2_MAX_RING_DEPTH]{};
+        int32_t total_slots{0};
+
+        void wire_from_layout(const PTO2SchedulerLayout &layout, DeviceArena &arena) {
+            if (layout.wake_total_slots <= 0) {
+                heads = nullptr;
+                waiters = nullptr;
+                total_slots = 0;
+                for (int r = 0; r < PTO2_MAX_RING_DEPTH; r++) {
+                    ring_offsets[r] = 0;
+                    ring_capacities[r] = 0;
+                }
+                return;
+            }
+            heads = static_cast<std::atomic<int32_t> *>(arena.region_ptr(layout.off_wake_heads));
+            waiters = static_cast<PTO2WakeWaiter *>(arena.region_ptr(layout.off_wake_waiters));
+            total_slots = layout.wake_total_slots;
+            for (int r = 0; r < PTO2_MAX_RING_DEPTH; r++) {
+                ring_offsets[r] = layout.wake_ring_offsets[r];
+                ring_capacities[r] = layout.wake_ring_capacities[r];
+            }
+        }
+
+        void reset_for_reuse() {
+            if (heads == nullptr || waiters == nullptr) return;
+            for (int32_t i = 0; i < total_slots; i++) {
+                heads[i].store(EMPTY, std::memory_order_relaxed);
+                waiters[i].next.store(EMPTY, std::memory_order_relaxed);
+                waiters[i].task_id_raw = PTO2TaskId::invalid().raw;
+            }
+        }
+    };
+
     alignas(64) AsyncWaitList async_wait_list;
+
+    // Disabled discovery state is kept out of the wiring/async hot layout.
+    PendingReadyState pending_ready;
+    WakeListState wake_lists;
 
     // Statistics (cold path, isolated from hot-path fields)
 #if PTO2_SCHED_PROFILING
@@ -725,17 +841,30 @@ struct PTO2SchedulerState {
         if (wiring.batch_index >= wiring.batch_count) {
             // Backoff: defer pop when queue holds fewer than a full batch,
             // unless force_drain, orch_needs_drain, or backoff limit reached.
-            if (!force_drain && wiring.queue.size() < WiringState::BATCH_SIZE) {
-                if (!wiring.orch_needs_drain.load(std::memory_order_acquire) &&
-                    wiring.backoff_counter < WiringState::BACKOFF_LIMIT) {
+            uint64_t queued = wiring.queue.size();
+            if (!force_drain && queued < WiringState::BATCH_SIZE) {
+                bool needs_drain = wiring.orch_needs_drain.load(std::memory_order_acquire);
+                if (!needs_drain && queued == 0) {
+                    return 0;
+                }
+                int backoff_limit =
+                    wiring.startup_drained ? WiringState::BACKOFF_LIMIT : WiringState::STARTUP_BACKOFF_LIMIT;
+                if (!needs_drain && wiring.backoff_counter < backoff_limit) {
                     wiring.backoff_counter++;
+                    if (wiring.backoff_counter == backoff_limit) {
+                        poll_pending_ready();
+                    }
                     return 0;
                 }
             }
             wiring.backoff_counter = 0;
             wiring.batch_count = wiring.queue.pop_batch(wiring.batch, WiringState::BATCH_SIZE);
             wiring.batch_index = 0;
-            if (wiring.batch_count == 0) return 0;
+            if (wiring.batch_count == 0) {
+                poll_pending_ready();
+                return 0;
+            }
+            wiring.startup_drained = true;
         }
 
         // Process tasks from local buffer in strict FIFO order.
@@ -745,6 +874,7 @@ struct PTO2SchedulerState {
             auto &rss = ring_sched_states[ring_id];
             int32_t wfanin = ws->payload->fanin_actual_count;
 
+            rss.lock_dep_pool();
             if (wfanin > 0 && rss.dep_pool.available() < wfanin) {
                 rss.dep_pool.reclaim(*rss.ring, rss.last_task_alive);
                 if (rss.dep_pool.available() < wfanin) {
@@ -795,12 +925,14 @@ struct PTO2SchedulerState {
                             }
                         }
                     }
+                    rss.unlock_dep_pool();
                     break;  // not enough dep_pool space — keep remainder for next call
                 }
             }
 
             wiring.batch_index++;
             wire_task(rss, ws, wfanin);
+            rss.unlock_dep_pool();
             wired++;
         }
 
@@ -846,6 +978,152 @@ struct PTO2SchedulerState {
         }
     }
 
+    bool try_claim_ready_once(PTO2TaskSlotState &slot_state) {
+        uint8_t state = slot_state.ready_state.load(std::memory_order_acquire);
+        for (;;) {
+            if ((state & PTO2_READY_CLAIMED) != 0) return false;
+            uint8_t desired = state | PTO2_READY_CLAIMED;
+            if (slot_state.ready_state.compare_exchange_weak(
+                    state, desired, std::memory_order_acq_rel, std::memory_order_acquire
+                )) {
+                return true;
+            }
+        }
+    }
+
+    struct PendingFaninScan {
+        int32_t missing_count{0};
+        PTO2TaskSlotState *single_missing{nullptr};
+    };
+
+    bool pending_entry_matches_current_task(const PendingReadyEntry &entry) {
+        PTO2TaskSlotState *slot_state = entry.slot_state;
+        if (slot_state == nullptr || slot_state->task == nullptr) return false;
+        return slot_state->task->task_id.raw == entry.task_id_raw;
+    }
+
+    PendingFaninScan scan_pending_fanin(PTO2TaskSlotState &slot_state) {
+        PendingFaninScan scan;
+        PTO2TaskPayload *payload = slot_state.payload;
+        for_each_fanin_slot_state(*payload, [&](PTO2TaskSlotState *producer) {
+            if (producer->is_completion_flag_set()) return;
+            scan.missing_count++;
+            scan.single_missing = producer;
+        });
+        if (scan.missing_count != 1) scan.single_missing = nullptr;
+        return scan;
+    }
+
+    int32_t wake_index_for_slot(PTO2TaskSlotState &slot_state) {
+        if (wake_lists.heads == nullptr || slot_state.task == nullptr) return -1;
+        int32_t ring_id = static_cast<int32_t>(slot_state.ring_id);
+        if (ring_id < 0 || ring_id >= PTO2_MAX_RING_DEPTH) return -1;
+        int32_t capacity = wake_lists.ring_capacities[ring_id];
+        if (capacity <= 0) return -1;
+        if (ring_sched_states[ring_id].ring == nullptr) return -1;
+        int32_t slot = ring_sched_states[ring_id].ring->get_slot_by_task_id(
+            static_cast<int32_t>(slot_state.task->task_id.local())
+        );
+        if (slot < 0 || slot >= capacity) return -1;
+        return wake_lists.ring_offsets[ring_id] + slot;
+    }
+
+    PTO2TaskSlotState *slot_for_wake_index(int32_t index) {
+        if (index < 0 || wake_lists.heads == nullptr) return nullptr;
+        for (int32_t r = 0; r < PTO2_MAX_RING_DEPTH; r++) {
+            int32_t begin = wake_lists.ring_offsets[r];
+            int32_t end = begin + wake_lists.ring_capacities[r];
+            if (index < begin || index >= end) continue;
+            if (ring_sched_states[r].ring == nullptr) return nullptr;
+            return &ring_sched_states[r].ring->get_slot_state_by_slot(index - begin);
+        }
+        return nullptr;
+    }
+
+    void open_wake_slot(PTO2TaskSlotState &slot_state) {
+        int32_t index = wake_index_for_slot(slot_state);
+        if (index < 0) return;
+        wake_lists.heads[index].store(WakeListState::EMPTY, std::memory_order_release);
+        wake_lists.waiters[index].next.store(WakeListState::EMPTY, std::memory_order_relaxed);
+        wake_lists.waiters[index].task_id_raw = slot_state.task->task_id.raw;
+    }
+
+    bool waiter_entry_matches_current_task(int32_t index) {
+        PTO2TaskSlotState *slot_state = slot_for_wake_index(index);
+        if (slot_state == nullptr || slot_state->task == nullptr) return false;
+        return slot_state->task->task_id.raw == wake_lists.waiters[index].task_id_raw;
+    }
+
+    bool should_use_pending_ready(int32_t fanin_actual_count) const {
+        return PendingReadyState::ENABLE_DISCOVERY &&
+               fanin_actual_count >= static_cast<int32_t>(PendingReadyState::MIN_FANIN);
+    }
+
+    bool try_register_wake_waiter(PTO2TaskSlotState &consumer, PTO2TaskSlotState &producer) {
+        int32_t producer_index = wake_index_for_slot(producer);
+        int32_t consumer_index = wake_index_for_slot(consumer);
+        if (producer_index < 0 || consumer_index < 0) return false;
+
+        wake_lists.waiters[consumer_index].task_id_raw = consumer.task->task_id.raw;
+        int32_t head = wake_lists.heads[producer_index].load(std::memory_order_acquire);
+        for (;;) {
+            if (head == WakeListState::CLOSED) {
+                if (producer.task_state.load(std::memory_order_acquire) != PTO2_TASK_PENDING ||
+                    producer.is_completion_flag_set()) {
+                    return false;
+                }
+                int32_t closed = WakeListState::CLOSED;
+                if (wake_lists.heads[producer_index].compare_exchange_weak(
+                        closed, WakeListState::EMPTY, std::memory_order_acq_rel, std::memory_order_acquire
+                    )) {
+                    head = WakeListState::EMPTY;
+                } else {
+                    head = closed;
+                }
+                continue;
+            }
+            wake_lists.waiters[consumer_index].next.store(head, std::memory_order_relaxed);
+            if (wake_lists.heads[producer_index].compare_exchange_weak(
+                    head, consumer_index, std::memory_order_acq_rel, std::memory_order_acquire
+                )) {
+                return true;
+            }
+        }
+    }
+
+    int poll_pending_ready(uint32_t budget = PendingReadyState::POLL_BUDGET) {
+        if (!PendingReadyState::ENABLE_DISCOVERY) return 0;
+        int routed = 0;
+        PendingReadyEntry entry;
+        for (uint32_t visited = 0; visited < budget && pending_ready.try_pop(entry); visited++) {
+            if (!pending_entry_matches_current_task(entry)) continue;
+
+            PTO2TaskSlotState &slot_state = *entry.slot_state;
+            if ((slot_state.ready_state.load(std::memory_order_acquire) & PTO2_READY_CLAIMED) != 0) continue;
+            if (slot_state.task_state.load(std::memory_order_acquire) != PTO2_TASK_PENDING) continue;
+
+            PendingFaninScan scan = scan_pending_fanin(slot_state);
+            if (scan.missing_count == 0) {
+                if (route_ready_once(slot_state)) routed++;
+                continue;
+            }
+
+            if (scan.missing_count == 1 && scan.single_missing != nullptr) {
+                bool registered = try_register_wake_waiter(slot_state, *scan.single_missing);
+                PendingFaninScan after_register = scan_pending_fanin(slot_state);
+                if (after_register.missing_count == 0) {
+                    if (route_ready_once(slot_state)) routed++;
+                } else if (!registered) {
+                    (void)pending_ready.try_push(&slot_state);
+                }
+                continue;
+            }
+
+            (void)pending_ready.try_push(&slot_state);
+        }
+        return routed;
+    }
+
     /**
      * Wire fanout edges for a single task. Sets fanin_count, acquires each
      * producer's fanout_lock, allocates dep_pool entries for live producers,
@@ -883,11 +1161,13 @@ struct PTO2SchedulerState {
             int32_t init_rc = early_finished + 1;
             int32_t new_rc = ws->fanin_refcount.fetch_add(init_rc, std::memory_order_acq_rel) + init_rc;
             if (new_rc >= ws->fanin_count) {
-                push_ready_routed(ws);
+                route_ready_once(*ws);
+            } else if (should_use_pending_ready(wfanin)) {
+                (void)pending_ready.try_push(ws);
             }
         } else {
             ws->fanin_refcount.fetch_add(1, std::memory_order_acq_rel);
-            push_ready_routed(ws);
+            route_ready_once(*ws);
         }
 
         ws->dep_pool_mark = rss.dep_pool.top;
@@ -1157,6 +1437,126 @@ struct PTO2SchedulerState {
         return slot_state.next_block_idx.load(std::memory_order_seq_cst) >= slot_state.logical_block_num;
     }
 
+    bool route_ready_once(
+        PTO2TaskSlotState &slot_state, PTO2LocalReadyBuffer *local_bufs = nullptr, SpecReleaseSink *sink = nullptr
+    ) {
+        if (!try_claim_ready_once(slot_state)) return false;
+
+        // Speculative early-dispatch: pre-staged tasks are released by doorbell
+        // here, skipping the ready-queue round-trip entirely.
+        if (try_speculative_release(slot_state, sink)) return true;
+
+        // Local-first: try per-CoreType thread-local buffer before global queue.
+        // Dummy slots bypass local_bufs (out-of-range for PTO2_NUM_RESOURCE_SHAPES)
+        // and go straight to dummy_ready_queue.
+        PTO2ResourceShape shape = slot_state.active_mask.to_shape();
+        if (shape == PTO2ResourceShape::DUMMY) {
+            dummy_ready_queue.push(&slot_state);
+        } else if (!local_bufs || !local_bufs[static_cast<int32_t>(shape)].try_push(&slot_state)) {
+            ready_queues[static_cast<int32_t>(shape)].push(&slot_state);
+        }
+        return true;
+    }
+
+#if PTO2_ORCH_PROFILING || PTO2_SCHED_PROFILING
+    bool route_ready_once(
+        PTO2TaskSlotState &slot_state, uint64_t &atomic_count, uint64_t &push_wait,
+        PTO2LocalReadyBuffer *local_bufs = nullptr, SpecReleaseSink *sink = nullptr
+    ) {
+        uint8_t state = slot_state.ready_state.load(std::memory_order_acquire);
+        atomic_count += 1;  // ready_state load
+        for (;;) {
+            if ((state & PTO2_READY_CLAIMED) != 0) return false;
+            uint8_t desired = state | PTO2_READY_CLAIMED;
+            if (slot_state.ready_state.compare_exchange_weak(
+                    state, desired, std::memory_order_acq_rel, std::memory_order_acquire
+                )) {
+                atomic_count += 1;  // ready_state CAS
+                break;
+            }
+            atomic_count += 1;  // failed ready_state CAS
+        }
+
+        // Speculative early-dispatch: pre-staged tasks are released by doorbell
+        // here, skipping the ready-queue round-trip entirely.
+        if (try_speculative_release(slot_state, sink)) return true;
+
+        PTO2ResourceShape shape = slot_state.active_mask.to_shape();
+        if (shape == PTO2ResourceShape::DUMMY) {
+            dummy_ready_queue.push(&slot_state, atomic_count, push_wait);
+        } else if (!local_bufs || !local_bufs[static_cast<int32_t>(shape)].try_push(&slot_state)) {
+            ready_queues[static_cast<int32_t>(shape)].push(&slot_state, atomic_count, push_wait);
+        }
+        return true;
+    }
+#endif
+
+    int drain_wake_list(
+        PTO2TaskSlotState &producer, PTO2LocalReadyBuffer *local_bufs = nullptr, SpecReleaseSink *sink = nullptr
+    ) {
+        int32_t producer_index = wake_index_for_slot(producer);
+        if (producer_index < 0) return 0;
+
+        int32_t current = wake_lists.heads[producer_index].load(std::memory_order_acquire);
+        if (current == WakeListState::EMPTY) return 0;
+        current = wake_lists.heads[producer_index].exchange(WakeListState::CLOSED, std::memory_order_acq_rel);
+        int routed = 0;
+        while (current >= 0) {
+            int32_t next = wake_lists.waiters[current].next.load(std::memory_order_relaxed);
+            wake_lists.waiters[current].next.store(WakeListState::EMPTY, std::memory_order_relaxed);
+
+            PTO2TaskSlotState *consumer = slot_for_wake_index(current);
+            if (consumer != nullptr && waiter_entry_matches_current_task(current) &&
+                consumer->task_state.load(std::memory_order_acquire) == PTO2_TASK_PENDING &&
+                (consumer->ready_state.load(std::memory_order_acquire) & PTO2_READY_CLAIMED) == 0) {
+                PendingFaninScan scan = scan_pending_fanin(*consumer);
+                if (scan.missing_count == 0) {
+                    if (route_ready_once(*consumer, local_bufs, sink)) routed++;
+                } else {
+                    (void)pending_ready.try_push(consumer);
+                }
+            }
+            current = next;
+        }
+        return routed;
+    }
+
+#if PTO2_ORCH_PROFILING || PTO2_SCHED_PROFILING
+    int drain_wake_list(
+        PTO2TaskSlotState &producer, uint64_t &atomic_count, uint64_t &push_wait,
+        PTO2LocalReadyBuffer *local_bufs = nullptr, SpecReleaseSink *sink = nullptr
+    ) {
+        int32_t producer_index = wake_index_for_slot(producer);
+        if (producer_index < 0) return 0;
+
+        int32_t current = wake_lists.heads[producer_index].load(std::memory_order_acquire);
+        atomic_count += 1;  // wake-list head load
+        if (current == WakeListState::EMPTY) return 0;
+        current = wake_lists.heads[producer_index].exchange(WakeListState::CLOSED, std::memory_order_acq_rel);
+        atomic_count += 1;  // wake-list head exchange
+        int routed = 0;
+        while (current >= 0) {
+            int32_t next = wake_lists.waiters[current].next.load(std::memory_order_relaxed);
+            wake_lists.waiters[current].next.store(WakeListState::EMPTY, std::memory_order_relaxed);
+
+            PTO2TaskSlotState *consumer = slot_for_wake_index(current);
+            if (consumer != nullptr && waiter_entry_matches_current_task(current) &&
+                consumer->task_state.load(std::memory_order_acquire) == PTO2_TASK_PENDING &&
+                (consumer->ready_state.load(std::memory_order_acquire) & PTO2_READY_CLAIMED) == 0) {
+                atomic_count += 2;  // task_state + ready_state loads
+                PendingFaninScan scan = scan_pending_fanin(*consumer);
+                if (scan.missing_count == 0) {
+                    if (route_ready_once(*consumer, atomic_count, push_wait, local_bufs, sink)) routed++;
+                } else {
+                    (void)pending_ready.try_push(consumer);
+                }
+            }
+            current = next;
+        }
+        return routed;
+    }
+#endif
+
     bool release_fanin_and_check_ready(
         PTO2TaskSlotState &slot_state, PTO2LocalReadyBuffer *local_bufs = nullptr, SpecReleaseSink *sink = nullptr
     ) {
@@ -1166,20 +1566,7 @@ struct PTO2SchedulerState {
         int32_t new_refcount = slot_state.fanin_refcount.fetch_add(1, std::memory_order_acq_rel) + 1;
 
         if (new_refcount == slot_state.fanin_count) {
-            // Speculative early-dispatch: pre-staged tasks are released by doorbell
-            // here, skipping the ready-queue round-trip entirely.
-            if (try_speculative_release(slot_state, sink)) return true;
-            // Local-first: try per-CoreType thread-local buffer before global queue
-            // Route by active_mask: AIC-containing tasks → buf[0], AIV-only → buf[1]
-            // DUMMY shape is out of range for local_bufs (sized PTO2_NUM_RESOURCE_SHAPES);
-            // dummy slots bypass the local fast path and go straight to dummy_ready_queue.
-            PTO2ResourceShape shape = slot_state.active_mask.to_shape();
-            if (shape == PTO2ResourceShape::DUMMY) {
-                dummy_ready_queue.push(&slot_state);
-            } else if (!local_bufs || !local_bufs[static_cast<int32_t>(shape)].try_push(&slot_state)) {
-                ready_queues[static_cast<int32_t>(shape)].push(&slot_state);
-            }
-            return true;
+            return route_ready_once(slot_state, local_bufs, sink);
         }
         return false;
     }
@@ -1193,20 +1580,7 @@ struct PTO2SchedulerState {
         atomic_count += 1;  // fanin_refcount.fetch_add
 
         if (new_refcount == slot_state.fanin_count) {
-            // Speculative early-dispatch: pre-staged tasks are released by doorbell
-            // here, skipping the ready-queue round-trip entirely.
-            if (try_speculative_release(slot_state, sink)) return true;
-            // Local-first: try per-CoreType thread-local buffer before global queue.
-            // Dummy slots bypass local_bufs (out-of-range for PTO2_NUM_RESOURCE_SHAPES)
-            // and go straight to dummy_ready_queue; use the profiling-aware push so
-            // atomic_count / push_wait stay consistent with the non-dummy path.
-            PTO2ResourceShape shape = slot_state.active_mask.to_shape();
-            if (shape == PTO2ResourceShape::DUMMY) {
-                dummy_ready_queue.push(&slot_state, atomic_count, push_wait);
-            } else if (!local_bufs || !local_bufs[static_cast<int32_t>(shape)].try_push(&slot_state)) {
-                ready_queues[static_cast<int32_t>(shape)].push(&slot_state, atomic_count, push_wait);
-            }
-            return true;
+            return route_ready_once(slot_state, atomic_count, push_wait, local_bufs, sink);
         }
         return false;
     }
@@ -1317,12 +1691,12 @@ struct PTO2SchedulerState {
 #else
         slot_state.lock_fanout();
 #endif
-        slot_state.task_state.store(PTO2_TASK_COMPLETED, std::memory_order_release);
+        slot_state.mark_completed();
         PTO2DepListEntry *current = slot_state.fanout_head;  // Protected by fanout_lock
         slot_state.unlock_fanout();
 
 #if PTO2_SCHED_PROFILING
-        lock_atomics += 2;  // state.store + unlock.store
+        lock_atomics += 3;  // task_state.store + ready_state.fetch_or + unlock.store
         g_sched_lock_atomic_count[thread_idx] += lock_atomics;
         g_sched_lock_wait_cycle[thread_idx] += lock_wait;
         PTO2_SCHED_CYCLE_LAP(g_sched_lock_cycle[thread_idx]);
@@ -1348,6 +1722,15 @@ struct PTO2SchedulerState {
         // below; their dispatch_fanin propagation is collected here and replayed
         // after the walk, so no consumer's doorbell waits on a sibling's propagate.
         SpecReleaseSink rel_sink;
+#if PTO2_SCHED_PROFILING
+        if (PendingReadyState::ENABLE_DISCOVERY) {
+            stats.tasks_enqueued += drain_wake_list(slot_state, fanout_atomics, push_wait, local_bufs, &rel_sink);
+        }
+#else
+        if (PendingReadyState::ENABLE_DISCOVERY) {
+            drain_wake_list(slot_state, local_bufs, &rel_sink);
+        }
+#endif
         while (current != nullptr) {
             PTO2TaskSlotState &consumer_slot = *current->slot_state;
 #if PTO2_SCHED_PROFILING
@@ -1426,6 +1809,10 @@ struct PTO2SchedulerState {
     static PTO2SchedulerLayout reserve_layout(DeviceArena &arena, int32_t dep_pool_capacity = PTO2_DEP_LIST_POOL_SIZE);
     static PTO2SchedulerLayout
     reserve_layout(DeviceArena &arena, const int32_t dep_pool_capacities[PTO2_MAX_RING_DEPTH]);
+    static PTO2SchedulerLayout reserve_layout(
+        DeviceArena &arena, const int32_t dep_pool_capacities[PTO2_MAX_RING_DEPTH],
+        const int32_t task_window_sizes[PTO2_MAX_RING_DEPTH]
+    );
 
     // Phase 3a: write everything *except* arena-internal pointer fields.
     // `sm_dev_base` is the device address of the SM (only stored, never
